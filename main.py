@@ -1,7 +1,13 @@
 """Soundora Audio Resolver backend.
 
-Search YouTube via yt-dlp and return a direct full-length audio URL plus the
-headers needed to stream it. Used as the full-song fallback in the Flutter app.
+Searches YouTube via yt-dlp with the full datacenter-IP pipeline (cookies,
+deno JS runtime, ejs challenge solver), downloads the complete audio file to a
+local cache and serves it from /audio/{video_id} with normal HTTP Range support.
+
+The Flutter app never receives a googlevideo.com URL: those URLs are signed for
+the resolving IP and, without a PO Token, only serve the first ~1MB of adaptive
+audio (any other byte range returns an empty 403). /stream is kept for clients
+still using the previous /resolve -> /stream flow.
 """
 
 import base64
@@ -10,12 +16,14 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 
 import httpx
 import yt_dlp
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response, StreamingResponse
 from starlette.responses import FileResponse
 
 app = FastAPI(title="Soundora Audio Resolver")
@@ -59,16 +67,13 @@ if _COOKIE_FILE:
 
 
 def _refresh_cookie_scratch() -> None:
-    """Sync the working cookie copy from the master before each yt-dlp call.
-
-    Successful yt-dlp runs refresh the session in the master file; the scratch
-    copy used by the server would otherwise go stale and get 403s.
-    """
+    """Sync the working cookie copy from the master before each yt-dlp call."""
     if _COOKIE_MASTER and _COOKIE_FILE:
         try:
             shutil.copyfile(_COOKIE_MASTER, _COOKIE_FILE)
         except OSError:
             pass
+
 
 # yt-dlp needs a JS runtime (deno) to solve YouTube signature/n challenges on
 # datacenter IPs. Make sure a user-level deno install is visible no matter how
@@ -83,6 +88,35 @@ for _deno_dir in (
         break
 
 _ID_RE = re.compile(r"^[\w-]{11}$")
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE)
+
+_CACHE_DIR = os.getenv("SOUNDORA_CACHE_DIR", os.path.join(tempfile.gettempdir(), "yt_stream"))
+_URL_FILES: dict[str, tuple[str, float]] = {}
+_CACHE_TTL = 15 * 60
+_DOWNLOAD_TIMEOUT = float(os.getenv("SOUNDORA_DL_TIMEOUT", "180"))
+_locks_guard = threading.Lock()
+_video_locks: dict[str, threading.Lock] = {}
+
+_MEDIA_TYPES = {
+    "mp4": "audio/mp4",
+    "m4a": "audio/mp4",
+    "opus": "audio/opus",
+    "webm": "audio/webm",
+    "ogg": "audio/ogg",
+    "mpeg": "audio/mpeg",
+    "mp3": "audio/mpeg",
+    "aac": "audio/aac",
+}
+
+
+def _media_type(path: str) -> str:
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    return _MEDIA_TYPES.get(ext, "audio/mpeg")
+
+
+def _video_lock(video_id: str) -> threading.Lock:
+    with _locks_guard:
+        return _video_locks.setdefault(video_id, threading.Lock())
 
 
 def _search(query: str, limit: int = 8) -> list:
@@ -173,31 +207,6 @@ def _pick_audio_url(info: dict) -> str | None:
                 best_audio = slot
     winner = best_combined or best_audio
     return winner[1] if winner else None
-    return None
-
-
-@app.get("/health")
-def health():
-    return {"status": "ok"}
-
-
-_CACHE_DIR = os.path.join(tempfile.gettempdir(), "yt_stream")
-_URL_FILES: dict[str, tuple[str, float]] = {}
-_CACHE_TTL = 15 * 60
-
-_MEDIA_TYPES = {
-    "mp4": "audio/mp4",
-    "m4a": "audio/mp4",
-    "opus": "audio/opus",
-    "webm": "audio/webm",
-    "ogg": "audio/ogg",
-    "mpeg": "audio/mpeg",
-}
-
-
-def _media_type(path: str) -> str:
-    ext = os.path.splitext(path)[1].lstrip(".").lower()
-    return _MEDIA_TYPES.get(ext, "audio/mpeg")
 
 
 def _sweep_cache(keep_seconds: int = 3600, max_files: int = 50) -> None:
@@ -223,52 +232,157 @@ def _sweep_cache(keep_seconds: int = 3600, max_files: int = 50) -> None:
                 pass
 
 
+def _cached_song(video_id: str) -> str | None:
+    try:
+        matches = [
+            os.path.join(_CACHE_DIR, f)
+            for f in os.listdir(_CACHE_DIR)
+            if f.startswith(video_id + ".") and os.path.getsize(os.path.join(_CACHE_DIR, f)) > 32 * 1024
+        ]
+    except OSError:
+        return None
+    if not matches:
+        return None
+    return max(matches, key=lambda p: (os.path.getmtime(p), os.path.getsize(p)))
+
+
 def _download_song(video_id: str) -> str:
     """Download a song by video id through the full yt-dlp pipeline.
 
     Raw googlevideo URL relays/generic downloads get 403 for real songs (n-sig /
     pot are validated at request time). Downloading by video id lets yt-dlp run
     its full extractor (cookies + JS runtime) and produce a playable local file,
-    which the /stream endpoint then serves with full Range support.
+    which /audio then serves with full Range support.
     """
-    os.makedirs(_CACHE_DIR, exist_ok=True)
-    template = os.path.join(_CACHE_DIR, f"{video_id}.%(ext)s")
-    opts = {
-        **_BASE_OPTS,
-        "outtmpl": template,
-        "noprogress": True,
-        "overwrites": True,
+    cached = _cached_song(video_id)
+    if cached:
+        return cached
+
+    with _video_lock(video_id):
+        cached = _cached_song(video_id)
+        if cached:
+            return cached
+        os.makedirs(_CACHE_DIR, exist_ok=True)
+        template = os.path.join(_CACHE_DIR, f"{video_id}.%(ext)s")
+        opts = {
+            **_BASE_OPTS,
+            "outtmpl": template,
+            "noprogress": True,
+            "overwrites": True,
+        }
+        _refresh_cookie_scratch()
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([video_id])
+        path = _cached_song(video_id)
+        if not path:
+            raise RuntimeError("download produced no file")
+        _sweep_cache()
+        return path
+
+
+def _range_response(path: str, range_header: str | None) -> Response:
+    size = os.path.getsize(path)
+    content_type = _media_type(path)
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Type": content_type,
+        "Cache-Control": "public, max-age=3600",
     }
-    _refresh_cookie_scratch()
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([video_id])
+
+    start, end = 0, size - 1
+    partial = False
+    if range_header:
+        match = _RANGE_RE.match(range_header.strip())
+        if match is None:
+            return Response(
+                status_code=416,
+                headers={**headers, "Content-Range": f"bytes */{size}"},
+            )
+        start_s, end_s = match.group(1), match.group(2)
+        if not start_s and not end_s:
+            return Response(
+                status_code=416,
+                headers={**headers, "Content-Range": f"bytes */{size}"},
+            )
+        if not start_s:  # suffix range: bytes=-N
+            suffix = int(end_s)
+            if suffix <= 0:
+                return Response(
+                    status_code=416,
+                    headers={**headers, "Content-Range": f"bytes */{size}"},
+                )
+            start = max(0, size - suffix)
+            end = size - 1
+        else:
+            start = int(start_s)
+            end = min(int(end_s), size - 1) if end_s else size - 1
+        if start >= size or start > end:
+            return Response(
+                status_code=416,
+                headers={**headers, "Content-Range": f"bytes */{size}"},
+            )
+        partial = True
+
+    length = end - start + 1
+    headers["Content-Length"] = str(length)
+    if partial:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+
+    def chunks():
+        remaining = length
+        with open(path, "rb") as f:
+            f.seek(start)
+            while remaining > 0:
+                data = f.read(min(65536, remaining))
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+
+    return StreamingResponse(chunks(), status_code=206 if partial else 200, headers=headers)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.api_route("/audio/{video_id}", methods=["GET", "HEAD"])
+async def audio(video_id: str, request: Request):
+    """Serve the complete cached audio file for [video_id] with Range support."""
+    if not _ID_RE.match(video_id):
+        raise HTTPException(status_code=400, detail="invalid video id")
     try:
-        matches = [
-            os.path.join(_CACHE_DIR, f)
-            for f in os.listdir(_CACHE_DIR)
-            if f.startswith(video_id + ".")
-        ]
-    except OSError:
-        matches = []
-    if not matches:
-        raise RuntimeError("download produced no file")
-    _sweep_cache()
-    return max(matches, key=lambda p: (os.path.getmtime(p), os.path.getsize(p)))
+        import asyncio
+        path = await asyncio.wait_for(
+            asyncio.to_thread(_download_song, video_id),
+            timeout=_DOWNLOAD_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="audio download timed out")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)[:300])
+
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Type": _media_type(path),
+                "Content-Length": str(os.path.getsize(path)),
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
+    return _range_response(path, request.headers.get("range"))
 
 
 @app.get("/stream")
 async def stream(request: Request, url: str | None = Query(default=None),
                  u: str | None = Query(default=None)):
-    """Serve a previously downloaded full song as a local file.
+    """Legacy endpoint: serve a previously downloaded full song as a local file.
 
-    The googlevideo URLs returned by /resolve are signed for this backend's IP,
-    so a device whose egress differs (e.g. the Android emulator) gets a 403 when
-    streaming them directly. /resolve downloads the song via the full yt-dlp
-    pipeline and registers it here, keyed by the exact URL it returned; this
-    endpoint serves that file back with Range support.
-
-    Pass the stream URL via ``url`` or, when a reverse proxy might inspect the
-    query (e.g. Codespaces tunnels), via ``u`` as base64url-encoded.
+    Accepts either the googlevideo URL returned by older /resolve versions
+    (looked up in _URL_FILES) or this server's own /audio/{videoId} URL.
     """
     if u is not None:
         try:
@@ -280,21 +394,33 @@ async def stream(request: Request, url: str | None = Query(default=None),
         raise HTTPException(status_code=400, detail="missing url")
 
     host = httpx.URL(url).host or ""
-    if "googlevideo.com" not in host:
-        raise HTTPException(status_code=400, detail="unsupported host")
+    if "googlevideo.com" in host:
+        h = hashlib.sha256(url.encode()).hexdigest()[:20]
+        entry = _URL_FILES.get(h)
+        if not entry or not os.path.exists(entry[0]) or time.time() - entry[1] > _CACHE_TTL:
+            raise HTTPException(
+                status_code=502,
+                detail="no cached audio for this url; please resolve again",
+            )
+        return FileResponse(entry[0], media_type=_media_type(entry[0]))
 
-    h = hashlib.sha256(url.encode()).hexdigest()[:20]
-    entry = _URL_FILES.get(h)
-    if not entry or not os.path.exists(entry[0]) or time.time() - entry[1] > _CACHE_TTL:
-        raise HTTPException(
-            status_code=502,
-            detail="no cached audio for this url; please resolve again",
-        )
-    return FileResponse(entry[0], media_type=_media_type(entry[0]))
+    match = re.search(r"/audio/([\w-]{11})(?:\?|$)", url)
+    if match and host == (httpx.URL(str(request.base_url)).host or ""):
+        import asyncio
+        try:
+            path = await asyncio.wait_for(
+                asyncio.to_thread(_download_song, match.group(1)),
+                timeout=_DOWNLOAD_TIMEOUT,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)[:300])
+        return FileResponse(path, media_type=_media_type(path))
+
+    raise HTTPException(status_code=400, detail="unsupported host")
 
 
 @app.get("/resolve")
-def resolve(title: str = Query(...), artist: str = ""):
+def resolve(request: Request, title: str = Query(...), artist: str = ""):
     query = f"{title} {artist}".strip()
     if not query:
         raise HTTPException(status_code=400, detail="empty query")
@@ -319,27 +445,29 @@ def resolve(title: str = Query(...), artist: str = ""):
         video_id = entry.get("id")
         if not video_id or not _ID_RE.match(video_id):
             continue
+        info = None
+        audio_url = None
         try:
             info = _resolve(video_id)
+            audio_url = _pick_audio_url(info)
         except Exception as e:
             last_error = str(e)
-            continue
-        url = _pick_audio_url(info)
-        if not url:
-            continue
-        headers = info.get("http_headers") or {}
         try:
             path = _download_song(video_id)
         except Exception as e:
             last_error = str(e)
             continue
-        _URL_FILES[hashlib.sha256(url.encode()).hexdigest()[:20]] = (path, time.time())
+        if audio_url:
+            _URL_FILES[hashlib.sha256(audio_url.encode()).hexdigest()[:20]] = (path, time.time())
+        base = str(request.base_url).rstrip("/")
         return {
-            "videoId": info.get("id"),
-            "title": info.get("title"),
-            "uploader": info.get("uploader"),
-            "duration": info.get("duration"),
-            "url": url,
-            "headers": headers,
+            "videoId": video_id,
+            "title": (info or {}).get("title") or entry.get("title"),
+            "uploader": (info or {}).get("uploader") or entry.get("uploader"),
+            "duration": (info or {}).get("duration") or entry.get("duration"),
+            # The app streams/downloads this complete cached file with Range
+            # support instead of touching the POT-gated googlevideo URL.
+            "url": f"{base}/audio/{video_id}",
+            "headers": {},
         }
     raise HTTPException(status_code=500, detail=f"no audio url ({last_error})")

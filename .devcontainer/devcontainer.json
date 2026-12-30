@@ -1,17 +1,14 @@
 {
   "name": "soundora-backend",
   "image": "mcr.microsoft.com/devcontainers/python:3.12",
-  "features": {
-    "ghcr.io/devcontainers/features/sshd:1": {},
-    "ghcr.io/devcontainers/features/deno:1": {}
-  },
   "forwardPorts": [8000],
-  "postCreateCommand": "pip install --no-cache-dir -r requirements.txt",
+  "postCreateCommand": "pip install --no-cache-dir -r requirements.txt && curl -fsSL https://deno.land/install.sh | sh",
   "postStartCommand": "if [ ! -f /tmp/uvicorn.pid ] || ! kill -0 \"$(cat /tmp/uvicorn.pid)\" 2>/dev/null; then cd /workspaces/soundora-backend && nohup python -m uvicorn main:app --host 0.0.0.0 --port 8000 > /tmp/uvicorn.log 2>&1 & echo $! > /tmp/uvicorn.pid; fi; echo \"postStart ran $(date -u +%FT%TZ)\" >> /tmp/poststart.log",
   "portsAttributes": {
     "8000": {
       "label": "Backend",
-      "onAutoForward": "notify"
+      "onAutoForward": "notify",
+      "visibility": "public"
     }
   }
 }
